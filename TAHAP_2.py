@@ -39,7 +39,8 @@ SUB_TAGIHAN = [
 ]
 
 ANGGOTA_DEFAULT = ["Suami", "Istri", "Keluarga"]
-PIN_SALDO_AWAL = "969696"
+PIN_SALDO_AWAL = "1234"
+KODE_HAPUS_RIWAYAT = "969696"
 
 
 @st.cache_resource
@@ -95,6 +96,10 @@ def tambah_transaksi(
 
 def hapus_transaksi(sb: Client, tx_id: int):
   sb.table("transaksi").delete().eq("id", int(tx_id)).execute()
+
+
+def hapus_semua_transaksi(sb: Client):
+  sb.table("transaksi").delete().neq("id", 0).execute()
 
 
 def load_data(sb: Client) -> pd.DataFrame:
@@ -647,6 +652,8 @@ saldo_terkini_total = saldo_awal_db + total_masuk_all - total_keluar_all
 
 if "saldo_terbuka" not in st.session_state:
   st.session_state.saldo_terbuka = False
+if "hapus_riwayat_terbuka" not in st.session_state:
+  st.session_state.hapus_riwayat_terbuka = False
 
 # --- Sidebar: Saldo Awal Terkunci PIN & Pengaturan Pencatat Baru ---
 st.sidebar.header("Saldo & Pengaturan")
@@ -951,14 +958,50 @@ elif menu == "3. Riwayat":
         hide_index=True,
     )
 
-    with st.expander("Hapus Transaksi Salah Input"):
+  with st.expander("Hapus Riwayat Transaksi (Terkunci Kode)"):
+    if not st.session_state.hapus_riwayat_terbuka:
+      kode_hapus = st.text_input(
+          "Masukkan Kode Akses Hapus", type="password", key="input_kode_hapus"
+      )
+      if st.button("Buka Menu Hapus Riwayat"):
+        if kode_hapus == KODE_HAPUS_RIWAYAT:
+          st.session_state.hapus_riwayat_terbuka = True
+          st.rerun()
+        else:
+          st.error("Kode akses salah.")
+    else:
+      st.success("Menu hapus riwayat terbuka.")
       id_hapus = st.number_input(
           "Masukkan ID transaksi yang ingin dihapus", min_value=0, step=1
       )
-      if st.button("Hapus ID Tersebut") and id_hapus > 0:
-        hapus_transaksi(sb, int(id_hapus))
-        st.success(f"Transaksi ID {int(id_hapus)} dihapus dari Cloud.")
-        st.rerun()
+      col_h1, col_h2 = st.columns(2)
+      with col_h1:
+        if st.button("Hapus ID Tersebut") and id_hapus > 0:
+          hapus_transaksi(sb, int(id_hapus))
+          st.session_state.hapus_riwayat_terbuka = False
+          st.success(f"Transaksi ID {int(id_hapus)} dihapus dari Cloud.")
+          st.rerun()
+      with col_h2:
+        if st.button("Kunci Menu Hapus"):
+          st.session_state.hapus_riwayat_terbuka = False
+          st.rerun()
+
+      st.divider()
+      st.warning(
+          "Menghapus semua riwayat akan mengosongkan seluruh data transaksi"
+          " di Cloud."
+      )
+      yakin_hapus_semua = st.checkbox(
+          "Saya yakin ingin menghapus SEMUA riwayat transaksi"
+      )
+      if st.button("Hapus Semua Riwayat", type="primary"):
+        if not yakin_hapus_semua:
+          st.error("Centang dulu kotak konfirmasi di atas.")
+        else:
+          hapus_semua_transaksi(sb)
+          st.session_state.hapus_riwayat_terbuka = False
+          st.success("Semua riwayat transaksi berhasil dihapus dari Cloud.")
+          st.rerun()
 
 # ================= 4. REKAPAN & EXPORT =================
 elif menu == "4. Rekapan & Export":
