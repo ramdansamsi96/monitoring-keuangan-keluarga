@@ -587,7 +587,7 @@ def buat_pdf(
 
 st.set_page_config(
     page_title="MONITORING KEUANGAN DaVa Family V 1.0.0",
-    page_icon="💰",
+    page_icon="LOGO_APLIAKSI.png",
     layout="wide",
 )
 
