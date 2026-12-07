@@ -1,0 +1,964 @@
+from datetime import date, datetime
+from io import BytesIO
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import pandas as pd
+import plotly.express as px
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+import streamlit as st
+from supabase import Client, create_client
+
+KATEGORI_LIST = [
+    "Belanja Kebutuhan Dapur",
+    "Makanan",
+    "Tagihan",
+    "Pendidikan Anak",
+    "Transportasi",
+    "BBM",
+    "Perabot Rumah",
+    "Kesehatan",
+    "Hutang Orang Lain",
+    "Sodakoh",
+    "Gaji",
+    "Kompensasi",
+    "THR",
+    "Insentif",
+]
+
+SUB_TAGIHAN = [
+    "Listrik",
+    "Wifi",
+    "Kuota",
+    "Pajak Kendaraan",
+    "Tagihan Lainnya",
+]
+
+ANGGOTA_DEFAULT = ["Suami", "Istri", "Keluarga"]
+
+
+@st.cache_resource
+def get_supabase() -> Client:
+  url = st.secrets["supabase"]["url"]
+  key = st.secrets["supabase"]["key"]
+  return create_client(url, key)
+
+
+def get_saldo_awal(sb: Client) -> float:
+  res = (
+      sb.table("pengaturan")
+      .select("nilai")
+      .eq("kunci", "saldo_awal")
+      .execute()
+  )
+  if res.data:
+    try:
+      return float(res.data[0]["nilai"])
+    except (ValueError, TypeError):
+      return 0.0
+  return 0.0
+
+
+def set_saldo_awal(sb: Client, nominal: float):
+  sb.table("pengaturan").upsert(
+      {"kunci": "saldo_awal", "nilai": str(float(nominal))},
+      on_conflict="kunci",
+  ).execute()
+
+
+def tambah_transaksi(
+    sb: Client,
+    tanggal: date,
+    jenis: str,
+    kategori: str,
+    sub_item: str,
+    nominal: float,
+    pencatat: str,
+    catatan: str,
+):
+  sb.table("transaksi").insert({
+      "tanggal": tanggal.isoformat(),
+      "jenis": jenis,
+      "kategori": kategori,
+      "sub_item": sub_item.strip(),
+      "nominal": float(nominal),
+      "pencatat": pencatat.strip(),
+      "catatan": catatan.strip(),
+      "created_at": datetime.now().isoformat(timespec="seconds"),
+  }).execute()
+
+
+def hapus_transaksi(sb: Client, tx_id: int):
+  sb.table("transaksi").delete().eq("id", int(tx_id)).execute()
+
+
+def load_data(sb: Client) -> pd.DataFrame:
+  res = (
+      sb.table("transaksi")
+      .select("*")
+      .order("tanggal", desc=True)
+      .order("id", desc=True)
+      .execute()
+  )
+  rows = res.data or []
+  if not rows:
+    return pd.DataFrame(
+        columns=[
+            "id",
+            "tanggal",
+            "jenis",
+            "kategori",
+            "sub_item",
+            "nominal",
+            "pencatat",
+            "catatan",
+            "created_at",
+        ]
+    )
+  df = pd.DataFrame(rows)
+  df["sub_item"] = df["sub_item"].fillna("")
+  df["catatan"] = df["catatan"].fillna("")
+  df["dt"] = pd.to_datetime(df["tanggal"])
+  df["tahun"] = df["dt"].dt.year
+  df["bulan"] = df["dt"].dt.to_period("M").astype(str)
+  return df
+
+
+def filter_periode(
+    df: pd.DataFrame, mode_waktu: str, ref_date: date
+) -> pd.DataFrame:
+  if df.empty:
+    return df
+  if mode_waktu == "Harian":
+    return df[df["tanggal"] == ref_date.isoformat()]
+  if mode_waktu == "Bulanan":
+    target_bln = f"{ref_date.year:04d}-{ref_date.month:02d}"
+    return df[df["bulan"] == target_bln]
+  if mode_waktu == "Tahunan":
+    return df[df["tahun"] == ref_date.year]
+  return df
+
+
+def hitung_saldo_berjalan(
+    df_all: pd.DataFrame, saldo_awal: float
+) -> pd.DataFrame:
+  if df_all.empty:
+    return df_all
+  df_chron = df_all.sort_values(["tanggal", "id"], ascending=[True, True]).copy()
+  delta = df_chron.apply(
+      lambda r: r["nominal"] if r["jenis"] == "Pemasukan" else -r["nominal"],
+      axis=1,
+  )
+  df_chron["saldo_setelah"] = saldo_awal + delta.cumsum()
+  return df_chron.sort_values(["tanggal", "id"], ascending=[False, False])
+
+
+def format_rp(nilai: float) -> str:
+  neg = "-" if nilai < 0 else ""
+  return f"{neg}Rp {abs(nilai):,.0f}".replace(",", ".")
+
+
+def buat_excel(
+    df_filtered: pd.DataFrame,
+    df_all: pd.DataFrame,
+    saldo_awal: float,
+    saldo_total_terkini: float,
+    mode_waktu: str = "Periode",
+    ref_date: date | None = None,
+) -> bytes:
+  output = BytesIO()
+  tgl_label = ref_date.strftime("%d %B %Y") if ref_date else "-"
+
+  font_judul = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+  font_sub = Font(name="Calibri", size=10, italic=True, color="333333")
+  font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+  font_data = Font(name="Calibri", size=10, bold=False, color="111111")
+  font_total = Font(name="Calibri", size=10, bold=True, color="111111")
+
+  fill_judul = PatternFill("solid", fgColor="1F4E78")
+  fill_hdr = PatternFill("solid", fgColor="2C3E50")
+  fill_zebra = PatternFill("solid", fgColor="F5F8FB")
+  fill_total = PatternFill("solid", fgColor="E2EBF3")
+
+  thin = Side(border_style="thin", color="CCCCCC")
+  med_top = Side(border_style="thin", color="2C3E50")
+  double_bot = Side(border_style="double", color="1F4E78")
+
+  border_cell = Border(left=thin, right=thin, top=thin, bottom=thin)
+  border_total = Border(left=thin, right=thin, top=med_top, bottom=double_bot)
+
+  fmt_rp = '"Rp "#,##0;-"Rp "#,##0;"Rp "0'
+
+  def auto_fit(ws, min_w=12, max_w=42, start_row=4):
+    for col_idx in range(1, ws.max_column + 1):
+      col_letter = get_column_letter(col_idx)
+      max_len = 0
+      for row_idx in range(start_row, ws.max_row + 1):
+        val = ws.cell(row=row_idx, column=col_idx).value
+        if val is None:
+          continue
+        txt = f"Rp {val:,.0f}" if isinstance(val, (int, float)) else str(val)
+        for line in txt.splitlines():
+          if len(line) > max_len:
+            max_len = len(line)
+      ws.column_dimensions[col_letter].width = max(
+          min_w, min(max_len + 4, max_w)
+      )
+
+  def tulis_sheet_tabel(
+      ws,
+      judul_sheet: str,
+      headers: list[str],
+      rows_data: list[list],
+      rp_cols: set[int],
+      center_cols: set[int] | None = None,
+      total_row: list | None = None,
+  ):
+    center_cols = center_cols or set()
+    n_cols = len(headers)
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_cols)
+    c_title = ws.cell(row=1, column=1, value=judul_sheet)
+    c_title.font = font_judul
+    c_title.fill = fill_judul
+    c_title.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 26
+
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=n_cols)
+    c_sub = ws.cell(
+        row=2,
+        column=1,
+        value=(
+            f"Periode: {mode_waktu} ({tgl_label})  |  Dicetak:"
+            f" {datetime.now().strftime('%d/%m/%Y %H:%M')}"
+        ),
+    )
+    c_sub.font = font_sub
+    c_sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 18
+
+    hdr_row = 4
+    ws.row_dimensions[hdr_row].height = 22
+    for idx, h_text in enumerate(headers, start=1):
+      cell = ws.cell(row=hdr_row, column=idx, value=h_text)
+      cell.font = font_hdr
+      cell.fill = fill_hdr
+      cell.border = border_cell
+      cell.alignment = Alignment(
+          horizontal="center" if idx in center_cols or idx in rp_cols else "left",
+          vertical="center",
+          wrap_text=True,
+      )
+
+    curr_row = hdr_row + 1
+    if not rows_data:
+      ws.merge_cells(
+          start_row=curr_row,
+          start_column=1,
+          end_row=curr_row,
+          end_column=n_cols,
+      )
+      empty_cell = ws.cell(
+          row=curr_row, column=1, value="Tidak ada data pada periode ini."
+      )
+      empty_cell.font = font_sub
+      empty_cell.alignment = Alignment(horizontal="center", vertical="center")
+      ws.row_dimensions[curr_row].height = 20
+      curr_row += 1
+    else:
+      for r_i, r_vals in enumerate(rows_data):
+        ws.row_dimensions[curr_row].height = 20
+        row_fill = fill_zebra if r_i % 2 == 1 else PatternFill(fill_type=None)
+        for c_i, val in enumerate(r_vals, start=1):
+          cell = ws.cell(row=curr_row, column=c_i, value=val)
+          cell.font = font_data
+          cell.border = border_cell
+          if r_i % 2 == 1:
+            cell.fill = row_fill
+          if c_i in rp_cols:
+            cell.number_format = fmt_rp
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+          elif c_i in center_cols:
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+          else:
+            cell.alignment = Alignment(
+                horizontal="left", vertical="center", wrap_text=True
+            )
+        curr_row += 1
+
+    if total_row is not None:
+      ws.row_dimensions[curr_row].height = 22
+      for c_i, val in enumerate(total_row, start=1):
+        cell = ws.cell(row=curr_row, column=c_i, value=val)
+        cell.font = font_total
+        cell.fill = fill_total
+        cell.border = border_total
+        if c_i in rp_cols:
+          cell.number_format = fmt_rp
+          cell.alignment = Alignment(horizontal="right", vertical="center")
+        elif c_i in center_cols:
+          cell.alignment = Alignment(horizontal="center", vertical="center")
+        else:
+          cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    ws.freeze_panes = f"A{hdr_row + 1}"
+    auto_fit(ws, start_row=hdr_row)
+
+  total_masuk_p = (
+      float(df_filtered[df_filtered["jenis"] == "Pemasukan"]["nominal"].sum())
+      if not df_filtered.empty
+      else 0.0
+  )
+  total_keluar_p = (
+      float(df_filtered[df_filtered["jenis"] == "Pengeluaran"]["nominal"].sum())
+      if not df_filtered.empty
+      else 0.0
+  )
+
+  with pd.ExcelWriter(output, engine="openpyxl") as writer:
+    wb = writer.book
+
+    ws_ringkas = wb.create_sheet(title="Ringkasan")
+    ringkas_rows = [
+        ["Saldo Awal / Dasar", float(saldo_awal)],
+        ["Total Pemasukan (Periode)", total_masuk_p],
+        ["Total Pengeluaran (Periode)", total_keluar_p],
+        ["Selisih Periode (Masuk - Keluar)", total_masuk_p - total_keluar_p],
+        ["Saldo Terkini (Seluruh Data)", float(saldo_total_terkini)],
+    ]
+    tulis_sheet_tabel(
+        ws_ringkas,
+        "RINGKASAN KEUANGAN KELUARGA",
+        ["Keterangan", "Nominal"],
+        ringkas_rows,
+        rp_cols={2},
+        total_row=["Saldo Terkini (Seluruh Data)", float(saldo_total_terkini)],
+    )
+
+    ws_riwayat = wb.create_sheet(title="Riwayat_Periode")
+    riwayat_rows = []
+    if not df_filtered.empty:
+      for _, r in df_filtered.iterrows():
+        riwayat_rows.append([
+            int(r["id"]),
+            str(r["tanggal"]),
+            str(r["jenis"]),
+            str(r["kategori"]),
+            str(r["sub_item"]),
+            float(r["nominal"]),
+            str(r["pencatat"]),
+            str(r["catatan"]),
+        ])
+    tulis_sheet_tabel(
+        ws_riwayat,
+        "RIWAYAT TRANSAKSI PERIODE",
+        [
+            "ID",
+            "Tanggal",
+            "Jenis",
+            "Kategori",
+            "Sub-Item",
+            "Nominal",
+            "Pencatat",
+            "Catatan Detail",
+        ],
+        riwayat_rows,
+        rp_cols={6},
+        center_cols={1, 2, 3},
+        total_row=[
+            "",
+            "",
+            "",
+            "",
+            "Selisih Bersih",
+            total_masuk_p - total_keluar_p,
+            "",
+            "",
+        ],
+    )
+
+    ws_rekap = wb.create_sheet(title="Rekap_Kategori")
+    rekap_rows = []
+    total_rekap = 0.0
+    if not df_filtered.empty:
+      grp_kat = (
+          df_filtered.groupby(["jenis", "kategori", "sub_item"], as_index=False)[
+              "nominal"
+          ]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      for _, r in grp_kat.iterrows():
+        nom = float(r["nominal"])
+        total_rekap += nom
+        rekap_rows.append(
+            [str(r["jenis"]), str(r["kategori"]), str(r["sub_item"]), nom]
+        )
+    tulis_sheet_tabel(
+        ws_rekap,
+        "REKAPITULASI PER KATEGORI & SUB-ITEM",
+        ["Jenis", "Kategori", "Sub-Item", "Total Nominal"],
+        rekap_rows,
+        rp_cols={4},
+        center_cols={1},
+        total_row=["", "", "Total Periode", total_rekap],
+    )
+
+    ws_orang = wb.create_sheet(title="Rekap_Pencatat")
+    orang_rows = []
+    total_orang = 0.0
+    if not df_filtered.empty:
+      grp_org = (
+          df_filtered.groupby(["pencatat", "jenis"], as_index=False)["nominal"]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      for _, r in grp_org.iterrows():
+        nom = float(r["nominal"])
+        total_orang += nom
+        orang_rows.append([str(r["pencatat"]), str(r["jenis"]), nom])
+    tulis_sheet_tabel(
+        ws_orang,
+        "REKAPITULASI PER PENCATAT",
+        ["Pencatat", "Jenis", "Total Nominal"],
+        orang_rows,
+        rp_cols={3},
+        center_cols={2},
+        total_row=["", "Total Periode", total_orang],
+    )
+
+    if "Sheet" in wb.sheetnames and len(wb.sheetnames) > 1:
+      wb.remove(wb["Sheet"])
+
+  return output.getvalue()
+
+
+def buat_pdf(
+    df_filtered: pd.DataFrame,
+    mode_waktu: str,
+    ref_date: date,
+    saldo_awal: float,
+    saldo_total_terkini: float,
+) -> bytes:
+  buf = BytesIO()
+  doc = SimpleDocTemplate(
+      buf,
+      pagesize=A4,
+      leftMargin=14 * mm,
+      rightMargin=14 * mm,
+      topMargin=14 * mm,
+      bottomMargin=14 * mm,
+  )
+  styles = getSampleStyleSheet()
+  style_title = ParagraphStyle(
+      "JudulLaporan",
+      parent=styles["Heading1"],
+      fontName="Helvetica-Bold",
+      fontSize=14,
+      spaceAfter=4,
+  )
+  style_sub = ParagraphStyle(
+      "SubLaporan",
+      parent=styles["Normal"],
+      fontName="Helvetica",
+      fontSize=9,
+      textColor=colors.HexColor("#444444"),
+      spaceAfter=10,
+  )
+  style_cell = ParagraphStyle(
+      "SelTabel", parent=styles["Normal"], fontName="Helvetica", fontSize=8
+  )
+  style_hdr = ParagraphStyle(
+      "HeaderTabel",
+      parent=styles["Normal"],
+      fontName="Helvetica-Bold",
+      fontSize=8,
+      textColor=colors.white,
+  )
+
+  total_masuk = (
+      df_filtered[df_filtered["jenis"] == "Pemasukan"]["nominal"].sum()
+      if not df_filtered.empty
+      else 0.0
+  )
+  total_keluar = (
+      df_filtered[df_filtered["jenis"] == "Pengeluaran"]["nominal"].sum()
+      if not df_filtered.empty
+      else 0.0
+  )
+
+  elemen = [
+      Paragraph("LAPORAN KEUANGAN KELUARGA", style_title),
+      Paragraph(
+          f"Periode: {mode_waktu} ({ref_date.strftime('%d %B %Y')}) | Dicetak:"
+          f" {datetime.now().strftime('%d/%m/%Y %H:%M')}",
+          style_sub,
+      ),
+  ]
+
+  tabel_ringkas = Table(
+      [
+          [
+              Paragraph("Saldo Awal", style_hdr),
+              Paragraph("Pemasukan Periode", style_hdr),
+              Paragraph("Pengeluaran Periode", style_hdr),
+              Paragraph("Saldo Terkini Total", style_hdr),
+          ],
+          [
+              Paragraph(format_rp(saldo_awal), style_cell),
+              Paragraph(format_rp(total_masuk), style_cell),
+              Paragraph(format_rp(total_keluar), style_cell),
+              Paragraph(format_rp(saldo_total_terkini), style_cell),
+          ],
+      ],
+      colWidths=[45 * mm, 45 * mm, 45 * mm, 47 * mm],
+  )
+  tabel_ringkas.setStyle(
+      TableStyle([
+          ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F4E78")),
+          ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F2F6FA")),
+          ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+          ("PADDING", (0, 0), (-1, -1), 5),
+      ])
+  )
+  elemen.extend([tabel_ringkas, Spacer(1, 10)])
+
+  data_rows = [[
+      Paragraph("Tanggal", style_hdr),
+      Paragraph("Jenis", style_hdr),
+      Paragraph("Kategori & Sub-Item", style_hdr),
+      Paragraph("Nominal", style_hdr),
+      Paragraph("Pencatat", style_hdr),
+      Paragraph("Catatan Detail", style_hdr),
+  ]]
+
+  if df_filtered.empty:
+    data_rows.append([
+        Paragraph("-", style_cell),
+        Paragraph("-", style_cell),
+        Paragraph("Tidak ada transaksi", style_cell),
+        Paragraph("Rp 0", style_cell),
+        Paragraph("-", style_cell),
+        Paragraph("-", style_cell),
+    ])
+  else:
+    for _, r in df_filtered.iterrows():
+      kat_gabung = (
+          f"{r['kategori']} ({r['sub_item']})"
+          if r["sub_item"]
+          else r["kategori"]
+      )
+      data_rows.append([
+          Paragraph(str(r["tanggal"]), style_cell),
+          Paragraph(str(r["jenis"]), style_cell),
+          Paragraph(kat_gabung, style_cell),
+          Paragraph(format_rp(float(r["nominal"])), style_cell),
+          Paragraph(str(r["pencatat"]), style_cell),
+          Paragraph(str(r["catatan"]), style_cell),
+      ])
+
+  tabel_tx = Table(
+      data_rows,
+      colWidths=[22 * mm, 22 * mm, 44 * mm, 28 * mm, 22 * mm, 44 * mm],
+      repeatRows=1,
+  )
+  tabel_tx.setStyle(
+      TableStyle([
+          ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2C3E50")),
+          (
+              "ROWBACKGROUNDS",
+              (0, 1),
+              (-1, -1),
+              [colors.white, colors.HexColor("#F9F9F9")],
+          ),
+          ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CCCCCC")),
+          ("VALIGN", (0, 0), (-1, -1), "TOP"),
+          ("PADDING", (0, 0), (-1, -1), 4),
+      ])
+  )
+  elemen.append(tabel_tx)
+
+  doc.build(elemen)
+  return buf.getvalue()
+
+
+st.set_page_config(
+    page_title="Keuangan Keluarga (Cloud)", page_icon="💰", layout="wide"
+)
+
+try:
+  sb = get_supabase()
+except Exception as e:
+  st.error(f"Gagal membaca konfigurasi Supabase dari .streamlit/secrets.toml: {e}")
+  st.stop()
+
+st.title("💰 Monitoring Keuangan Keluarga (Tahap 2 - Cloud)")
+
+try:
+  df_all = load_data(sb)
+  saldo_awal_db = get_saldo_awal(sb)
+except Exception as e:
+  st.error(
+      "Gagal terhubung ke database Supabase. Cek URL/Key di secrets.toml dan"
+      f" pastikan tabel sudah dibuat: {e}"
+  )
+  st.stop()
+
+total_masuk_all = (
+    df_all[df_all["jenis"] == "Pemasukan"]["nominal"].sum()
+    if not df_all.empty
+    else 0.0
+)
+total_keluar_all = (
+    df_all[df_all["jenis"] == "Pengeluaran"]["nominal"].sum()
+    if not df_all.empty
+    else 0.0
+)
+saldo_terkini_total = saldo_awal_db + total_masuk_all - total_keluar_all
+
+# --- Sidebar: Saldo Awal, Filter Waktu & Pencatat ---
+st.sidebar.header("Saldo & Pengaturan")
+
+saldo_input_baru = st.sidebar.number_input(
+    "Saldo Awal / Saldo Dasar (Rp)",
+    value=float(saldo_awal_db),
+    step=50000.0,
+    format="%.0f",
+    help=(
+        "Atur saldo awal sebelum transaksi tercatat. Pemasukan akan menaikkan"
+        " saldo, pengeluaran akan menurunkan saldo."
+    ),
+)
+if st.sidebar.button("Update Saldo Awal"):
+  set_saldo_awal(sb, saldo_input_baru)
+  st.sidebar.success("Saldo awal diperbarui di Cloud!")
+  st.rerun()
+
+st.sidebar.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
+st.sidebar.divider()
+
+mode_waktu = st.sidebar.selectbox(
+    "Rentang Waktu", ["Harian", "Bulanan", "Tahunan", "Semua"]
+)
+ref_date = st.sidebar.date_input("Tanggal Acuan", value=date.today())
+
+daftar_pencatat = sorted(
+    set(
+        ANGGOTA_DEFAULT
+        + (
+            df_all["pencatat"].dropna().unique().tolist()
+            if not df_all.empty
+            else []
+        )
+    )
+)
+pencatat_aktif = st.sidebar.selectbox("Siapa yang Mencatat?", daftar_pencatat)
+pencatat_baru = st.sidebar.text_input(
+    "Atau ketik nama pencatat baru", placeholder="Contoh: Kakak / Adik"
+)
+if pencatat_baru.strip():
+  pencatat_aktif = pencatat_baru.strip()
+
+df_periode = filter_periode(df_all, mode_waktu, ref_date)
+
+# --- Menu Utama ---
+menu = st.radio(
+    "Menu",
+    [
+        "1. Catat Baru",
+        "2. Dasbor & Grafik",
+        "3. Riwayat",
+        "4. Rekapan & Export",
+    ],
+    horizontal=True,
+)
+
+# ================= 1. CATAT BARU =================
+if menu == "1. Catat Baru":
+  st.subheader("Catat Pemasukan / Pengeluaran Baru")
+
+  col_pre1, col_pre2, col_pre3 = st.columns(3)
+  with col_pre1:
+    jenis_input = st.selectbox("Jenis", ["Pengeluaran", "Pemasukan"])
+  with col_pre2:
+    kategori_input = st.selectbox("Kategori", KATEGORI_LIST)
+  with col_pre3:
+    if kategori_input == "Tagihan":
+      sub_pilihan = st.selectbox("Jenis Tagihan", SUB_TAGIHAN)
+      sub_item_input = (
+          st.text_input(
+              "Detail Tagihan Lainnya", placeholder="Contoh: PDAM / BPJS"
+          )
+          if sub_pilihan == "Tagihan Lainnya"
+          else sub_pilihan
+      )
+    else:
+      sub_item_input = st.text_input(
+          "Sub-Item / Rincian Singkat (Opsional)",
+          placeholder="Contoh: Beras 5kg / Solar / SPP",
+      )
+
+  with st.form("form_transaksi", clear_on_submit=True):
+    col1, col2 = st.columns(2)
+    with col1:
+      tgl_input = st.date_input("Tanggal", value=ref_date)
+      nominal_input = st.number_input(
+          "Nominal (Rp)", min_value=0.0, step=5000.0, format="%.0f"
+      )
+    with col2:
+      pencatat_input = st.text_input("Dicatat oleh", value=pencatat_aktif)
+      catatan_input = st.text_area(
+          "Catatan Detail",
+          height=80,
+          placeholder=(
+              "Tulis rincian item, toko/tempat, atau keperluan secara detail..."
+          ),
+      )
+
+    simpan = st.form_submit_button("Simpan Transaksi", type="primary")
+    if simpan:
+      if nominal_input <= 0:
+        st.error("Nominal harus lebih dari 0.")
+      elif not pencatat_input.strip():
+        st.error("Nama pencatat tidak boleh kosong.")
+      else:
+        tambah_transaksi(
+            sb,
+            tgl_input,
+            jenis_input,
+            kategori_input,
+            sub_item_input,
+            nominal_input,
+            pencatat_input,
+            catatan_input,
+        )
+        perubahan = (
+            f"+{format_rp(nominal_input)}"
+            if jenis_input == "Pemasukan"
+            else f"-{format_rp(nominal_input)}"
+        )
+        st.success(
+            f"Tersimpan ke Cloud ({perubahan}) — {kategori_input}"
+            f" {f'[{sub_item_input}]' if sub_item_input else ''} oleh"
+            f" {pencatat_input}."
+        )
+        st.rerun()
+
+# ================= 2. DASBOR & GRAFIK =================
+elif menu == "2. Dasbor & Grafik":
+  st.subheader(
+      f"Dasbor Keuangan — {mode_waktu} ({ref_date.strftime('%d %B %Y')})"
+  )
+
+  masuk_periode = (
+      df_periode[df_periode["jenis"] == "Pemasukan"]["nominal"].sum()
+      if not df_periode.empty
+      else 0.0
+  )
+  keluar_periode = (
+      df_periode[df_periode["jenis"] == "Pengeluaran"]["nominal"].sum()
+      if not df_periode.empty
+      else 0.0
+  )
+  selisih_periode = masuk_periode - keluar_periode
+
+  k1, k2, k3, k4 = st.columns(4)
+  k1.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
+  k2.metric("Pemasukan Periode", format_rp(masuk_periode))
+  k3.metric("Pengeluaran Periode", format_rp(keluar_periode))
+  k4.metric("Selisih Periode", format_rp(selisih_periode))
+
+  df_keluar = (
+      df_periode[df_periode["jenis"] == "Pengeluaran"]
+      if not df_periode.empty
+      else pd.DataFrame()
+  )
+
+  st.markdown("### Grafik Pengeluaran Terbesar (Apa & Siapa)")
+  if df_keluar.empty:
+    st.info("Belum ada data pengeluaran pada rentang waktu yang dipilih.")
+  else:
+    g1, g2 = st.columns(2)
+    with g1:
+      by_kat = (
+          df_keluar.groupby("kategori", as_index=False)["nominal"]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      fig_kat = px.bar(
+          by_kat,
+          x="kategori",
+          y="nominal",
+          title="Pengeluaran Terbesar per Kategori",
+          text_auto=".2s",
+      )
+      fig_kat.update_layout(
+          xaxis_title="", yaxis_title="Nominal (Rp)", xaxis_tickangle=-25
+      )
+      st.plotly_chart(fig_kat, use_container_width=True)
+
+    with g2:
+      by_orang = (
+          df_keluar.groupby("pencatat", as_index=False)["nominal"]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      fig_orang = px.pie(
+          by_orang,
+          names="pencatat",
+          values="nominal",
+          title="Porsi Pengeluaran per Pencatat",
+          hole=0.4,
+      )
+      st.plotly_chart(fig_orang, use_container_width=True)
+
+    st.markdown("### Rincian Item & Sub-Item Pengeluaran")
+    rekap_item = (
+        df_keluar.groupby(["kategori", "sub_item", "pencatat"], as_index=False)
+        .agg(total_rp=("nominal", "sum"), frekuensi=("id", "count"))
+        .sort_values("total_rp", ascending=False)
+    )
+    st.dataframe(rekap_item, use_container_width=True, hide_index=True)
+
+# ================= 3. RIWAYAT =================
+elif menu == "3. Riwayat":
+  st.subheader("Riwayat Transaksi & Pergerakan Saldo")
+  df_with_saldo = hitung_saldo_berjalan(df_all, saldo_awal_db)
+  df_view_base = filter_periode(df_with_saldo, mode_waktu, ref_date)
+
+  if df_view_base.empty:
+    st.info("Tidak ada transaksi pada periode ini.")
+  else:
+    c_f1, c_f2, c_f3 = st.columns(3)
+    with c_f1:
+      filter_orang = st.multiselect(
+          "Filter Pencatat",
+          sorted(df_view_base["pencatat"].unique()),
+          default=sorted(df_view_base["pencatat"].unique()),
+      )
+    with c_f2:
+      filter_jenis = st.multiselect(
+          "Filter Jenis",
+          ["Pemasukan", "Pengeluaran"],
+          default=["Pemasukan", "Pengeluaran"],
+      )
+    with c_f3:
+      filter_kat = st.multiselect(
+          "Filter Kategori",
+          sorted(df_view_base["kategori"].unique()),
+          default=sorted(df_view_base["kategori"].unique()),
+      )
+
+    df_view = df_view_base[
+        df_view_base["pencatat"].isin(filter_orang)
+        & df_view_base["jenis"].isin(filter_jenis)
+        & df_view_base["kategori"].isin(filter_kat)
+    ][[
+        "id",
+        "tanggal",
+        "jenis",
+        "kategori",
+        "sub_item",
+        "nominal",
+        "saldo_setelah",
+        "pencatat",
+        "catatan",
+    ]].copy()
+
+    df_view["nominal_fmt"] = df_view["nominal"].apply(format_rp)
+    df_view["saldo_setelah_fmt"] = df_view["saldo_setelah"].apply(format_rp)
+
+    st.dataframe(
+        df_view[[
+            "id",
+            "tanggal",
+            "jenis",
+            "kategori",
+            "sub_item",
+            "nominal_fmt",
+            "saldo_setelah_fmt",
+            "pencatat",
+            "catatan",
+        ]].rename(
+            columns={
+                "nominal_fmt": "nominal",
+                "saldo_setelah_fmt": "saldo_setelah",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    with st.expander("Hapus Transaksi Salah Input"):
+      id_hapus = st.number_input(
+          "Masukkan ID transaksi yang ingin dihapus", min_value=0, step=1
+      )
+      if st.button("Hapus ID Tersebut") and id_hapus > 0:
+        hapus_transaksi(sb, int(id_hapus))
+        st.success(f"Transaksi ID {int(id_hapus)} dihapus dari Cloud.")
+        st.rerun()
+
+# ================= 4. REKAPAN & EXPORT =================
+elif menu == "4. Rekapan & Export":
+  st.subheader("Rekapan & Export ke Excel / PDF")
+  if df_periode.empty:
+    st.info("Belum ada data untuk direkap pada periode ini.")
+  else:
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+      st.markdown("**Rekap per Kategori & Sub-Item**")
+      r_kat = (
+          df_periode.groupby(["jenis", "kategori", "sub_item"], as_index=False)[
+              "nominal"
+          ]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      st.dataframe(r_kat, use_container_width=True, hide_index=True)
+    with col_r2:
+      st.markdown("**Rekap per Pencatat**")
+      r_org = (
+          df_periode.groupby(["pencatat", "jenis"], as_index=False)["nominal"]
+          .sum()
+          .sort_values("nominal", ascending=False)
+      )
+      st.dataframe(r_org, use_container_width=True, hide_index=True)
+
+  col_ex1, col_ex2 = st.columns(2)
+  with col_ex1:
+    excel_bytes = buat_excel(
+        df_periode,
+        df_all,
+        saldo_awal_db,
+        saldo_terkini_total,
+        mode_waktu=mode_waktu,
+        ref_date=ref_date,
+    )
+    st.download_button(
+        label="📥 Download Rekapan Excel (.xlsx)",
+        data=excel_bytes,
+        file_name=(
+            f"rekapan_keuangan_{mode_waktu.lower()}_{ref_date.isoformat()}.xlsx"
+        ),
+        mime=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+        type="primary",
+        use_container_width=True,
+    )
+  with col_ex2:
+    pdf_bytes = buat_pdf(
+        df_periode, mode_waktu, ref_date, saldo_awal_db, saldo_terkini_total
+    )
+    st.download_button(
+        label="📄 Download Laporan PDF (.pdf)",
+        data=pdf_bytes,
+        file_name=(
+            f"laporan_keuangan_{mode_waktu.lower()}_{ref_date.isoformat()}.pdf"
+        ),
+        mime="application/pdf",
+        use_container_width=True,
+    )
