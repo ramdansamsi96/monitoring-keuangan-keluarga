@@ -331,7 +331,7 @@ def buat_excel(
     ]
     tulis_sheet_tabel(
         ws_ringkas,
-        "RINGKASAN KEUANGAN KELUARGA",
+        "RINGKASAN KEUANGAN DaVa Family",
         ["Keterangan", "Nominal"],
         ringkas_rows,
         rp_cols={2},
@@ -491,7 +491,7 @@ def buat_pdf(
   )
 
   elemen = [
-      Paragraph("LAPORAN KEUANGAN KELUARGA", style_title),
+      Paragraph("LAPORAN KEUANGAN DaVa Family", style_title),
       Paragraph(
           f"Periode: {mode_waktu} ({ref_date.strftime('%d %B %Y')}) | Dicetak:"
           f" {datetime.now().strftime('%d/%m/%Y %H:%M')}",
@@ -586,7 +586,9 @@ def buat_pdf(
 
 
 st.set_page_config(
-    page_title="Keuangan Keluarga (Cloud)", page_icon="💰", layout="wide"
+    page_title="MONITORING KEUANGAN DaVa Family V 1.0.0",
+    page_icon="💰",
+    layout="wide",
 )
 
 try:
@@ -595,7 +597,7 @@ except Exception as e:
   st.error(f"Gagal membaca konfigurasi Supabase dari .streamlit/secrets.toml: {e}")
   st.stop()
 
-st.title("💰 Monitoring Keuangan Keluarga (Tahap 2 - Cloud)")
+st.title("💰 MONITORING KEUANGAN DaVa Family V 1.0.0")
 
 try:
   df_all = load_data(sb)
