@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from io import BytesIO
+from pathlib import Path
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
@@ -585,10 +586,28 @@ def buat_pdf(
   return buf.getvalue()
 
 
+icon_path = Path(__file__).parent / "LOGO_APLIAKSI.png"
+page_icon_val = str(icon_path) if icon_path.exists() else "LOGO_APLIAKSI.png"
+
 st.set_page_config(
     page_title="MONITORING KEUANGAN DaVa Family V 1.0.0",
-    page_icon="LOGO_APLIAKSI.png",
+    page_icon=page_icon_val,
     layout="wide",
+)
+
+# Sembunyikan toolbar bawaan Streamlit Cloud (Share, GitHub, Fork, dll.)
+st.markdown(
+    """
+    <style>
+        [data-testid="stToolbar"],
+        [data-testid="stHeaderActionElements"],
+        .stAppDeployButton,
+        #MainMenu {
+            display: none !important;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 try:
