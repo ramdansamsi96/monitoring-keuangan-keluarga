@@ -39,6 +39,7 @@ SUB_TAGIHAN = [
 ]
 
 ANGGOTA_DEFAULT = ["Suami", "Istri", "Keluarga"]
+PIN_SALDO_AWAL = "969696"
 
 
 @st.cache_resource
@@ -595,15 +596,19 @@ st.set_page_config(
     layout="wide",
 )
 
-# Sembunyikan toolbar bawaan Streamlit Cloud (Share, GitHub, Fork, dll.)
+# Sembunyikan tombol Share/GitHub/Fork di pojok kanan atas tanpa menghilangkan tombol buka sidebar (>)
 st.markdown(
     """
     <style>
-        [data-testid="stToolbar"],
+        [data-testid="stToolbarActions"],
         [data-testid="stHeaderActionElements"],
         .stAppDeployButton,
         #MainMenu {
             display: none !important;
+        }
+        [data-testid="stSidebarCollapsedControl"] {
+            display: flex !important;
+            visibility: visible !important;
         }
     </style>
     """,
@@ -640,32 +645,55 @@ total_keluar_all = (
 )
 saldo_terkini_total = saldo_awal_db + total_masuk_all - total_keluar_all
 
-# --- Sidebar: Saldo Awal, Filter Waktu & Pencatat ---
+if "saldo_terbuka" not in st.session_state:
+  st.session_state.saldo_terbuka = False
+
+# --- Sidebar: Saldo Awal Terkunci PIN & Pengaturan Pencatat Baru ---
 st.sidebar.header("Saldo & Pengaturan")
-
-saldo_input_baru = st.sidebar.number_input(
-    "Saldo Awal / Saldo Dasar (Rp)",
-    value=float(saldo_awal_db),
-    step=50000.0,
-    format="%.0f",
-    help=(
-        "Atur saldo awal sebelum transaksi tercatat. Pemasukan akan menaikkan"
-        " saldo, pengeluaran akan menurunkan saldo."
-    ),
-)
-if st.sidebar.button("Update Saldo Awal"):
-  set_saldo_awal(sb, saldo_input_baru)
-  st.sidebar.success("Saldo awal diperbarui di Cloud!")
-  st.rerun()
-
+st.sidebar.metric("Saldo Awal Tersimpan", format_rp(saldo_awal_db))
 st.sidebar.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
+
+if not st.session_state.saldo_terbuka:
+  with st.sidebar.expander("Buka Kunci Ubah Saldo Awal"):
+    pin_input = st.text_input(
+        "Masukkan PIN", type="password", key="input_pin_saldo"
+    )
+    if st.button("Buka Kunci Saldo"):
+      if pin_input == PIN_SALDO_AWAL:
+        st.session_state.saldo_terbuka = True
+        st.rerun()
+      else:
+        st.error("PIN salah.")
+else:
+  st.sidebar.success("Kunci edit saldo awal terbuka.")
+  saldo_input_baru = st.sidebar.number_input(
+      "Saldo Awal / Saldo Dasar (Rp)",
+      value=float(saldo_awal_db),
+      step=50000.0,
+      format="%.0f",
+      help=(
+          "Atur saldo awal sebelum transaksi tercatat. Pemasukan akan menaikkan"
+          " saldo, pengeluaran akan menurunkan saldo."
+      ),
+  )
+  col_s1, col_s2 = st.sidebar.columns(2)
+  with col_s1:
+    if st.button("Update Saldo"):
+      set_saldo_awal(sb, saldo_input_baru)
+      st.session_state.saldo_terbuka = False
+      st.sidebar.success("Saldo awal diperbarui di Cloud!")
+      st.rerun()
+  with col_s2:
+    if st.button("Kunci Lagi"):
+      st.session_state.saldo_terbuka = False
+      st.rerun()
+
 st.sidebar.divider()
-
-mode_waktu = st.sidebar.selectbox(
-    "Rentang Waktu", ["Harian", "Bulanan", "Tahunan", "Semua"]
+pencatat_baru = st.sidebar.text_input(
+    "Tambah nama pencatat baru", placeholder="Contoh: Kakak / Adik"
 )
-ref_date = st.sidebar.date_input("Tanggal Acuan", value=date.today())
 
+# --- Bilah Ringkasan & Filter Utama (Langsung Terlihat di HP maupun Laptop) ---
 daftar_pencatat = sorted(
     set(
         ANGGOTA_DEFAULT
@@ -676,12 +704,22 @@ daftar_pencatat = sorted(
         )
     )
 )
-pencatat_aktif = st.sidebar.selectbox("Siapa yang Mencatat?", daftar_pencatat)
-pencatat_baru = st.sidebar.text_input(
-    "Atau ketik nama pencatat baru", placeholder="Contoh: Kakak / Adik"
-)
-if pencatat_baru.strip():
-  pencatat_aktif = pencatat_baru.strip()
+
+with st.container(border=True):
+  f1, f2, f3, f4 = st.columns([1.2, 1.1, 1.1, 1.2])
+  with f1:
+    st.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
+  with f2:
+    mode_waktu = st.selectbox(
+        "Rentang Waktu", ["Harian", "Bulanan", "Tahunan", "Semua"]
+    )
+  with f3:
+    ref_date = st.date_input("Tanggal Acuan", value=date.today())
+  with f4:
+    pencatat_aktif = st.selectbox("Siapa yang Mencatat?", daftar_pencatat)
+
+  if pencatat_baru.strip():
+    pencatat_aktif = pencatat_baru.strip()
 
 df_periode = filter_periode(df_all, mode_waktu, ref_date)
 
