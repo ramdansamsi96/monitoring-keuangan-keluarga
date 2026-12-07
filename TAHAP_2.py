@@ -595,19 +595,15 @@ st.set_page_config(
     layout="wide",
 )
 
-# Sembunyikan tombol Share/GitHub/Fork di pojok kanan atas tanpa menghilangkan tombol buka sidebar (>)
+# Sembunyikan toolbar bawaan Streamlit Cloud (Share, GitHub, Fork, dll.)
 st.markdown(
     """
     <style>
-        [data-testid="stToolbarActions"],
+        [data-testid="stToolbar"],
         [data-testid="stHeaderActionElements"],
         .stAppDeployButton,
         #MainMenu {
             display: none !important;
-        }
-        [data-testid="stSidebarCollapsedControl"] {
-            display: flex !important;
-            visibility: visible !important;
         }
     </style>
     """,
@@ -644,7 +640,7 @@ total_keluar_all = (
 )
 saldo_terkini_total = saldo_awal_db + total_masuk_all - total_keluar_all
 
-# --- Sidebar: Saldo Awal & Pengaturan ---
+# --- Sidebar: Saldo Awal, Filter Waktu & Pencatat ---
 st.sidebar.header("Saldo & Pengaturan")
 
 saldo_input_baru = st.sidebar.number_input(
@@ -663,8 +659,13 @@ if st.sidebar.button("Update Saldo Awal"):
   st.rerun()
 
 st.sidebar.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
+st.sidebar.divider()
 
-# --- Bilah Ringkasan & Filter Utama (Langsung Terlihat di HP maupun Laptop) ---
+mode_waktu = st.sidebar.selectbox(
+    "Rentang Waktu", ["Harian", "Bulanan", "Tahunan", "Semua"]
+)
+ref_date = st.sidebar.date_input("Tanggal Acuan", value=date.today())
+
 daftar_pencatat = sorted(
     set(
         ANGGOTA_DEFAULT
@@ -675,25 +676,12 @@ daftar_pencatat = sorted(
         )
     )
 )
-
-with st.container(border=True):
-  f1, f2, f3, f4 = st.columns([1.2, 1.1, 1.1, 1.2])
-  with f1:
-    st.metric("Saldo Terkini (Total)", format_rp(saldo_terkini_total))
-  with f2:
-    mode_waktu = st.selectbox(
-        "Rentang Waktu", ["Harian", "Bulanan", "Tahunan", "Semua"]
-    )
-  with f3:
-    ref_date = st.date_input("Tanggal Acuan", value=date.today())
-  with f4:
-    pencatat_aktif = st.selectbox("Siapa yang Mencatat?", daftar_pencatat)
-
-  pencatat_baru = st.sidebar.text_input(
-      "Atau ketik nama pencatat baru", placeholder="Contoh: Kakak / Adik"
-  )
-  if pencatat_baru.strip():
-    pencatat_aktif = pencatat_baru.strip()
+pencatat_aktif = st.sidebar.selectbox("Siapa yang Mencatat?", daftar_pencatat)
+pencatat_baru = st.sidebar.text_input(
+    "Atau ketik nama pencatat baru", placeholder="Contoh: Kakak / Adik"
+)
+if pencatat_baru.strip():
+  pencatat_aktif = pencatat_baru.strip()
 
 df_periode = filter_periode(df_all, mode_waktu, ref_date)
 
