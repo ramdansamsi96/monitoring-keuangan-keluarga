@@ -615,6 +615,15 @@ st.markdown(
             display: flex !important;
             visibility: visible !important;
         }
+        .preview-rp-box {
+            margin-top: 4px;
+            padding: 6px 10px;
+            border-radius: 6px;
+            background-color: rgba(31, 78, 120, 0.14);
+            border-left: 3px solid #4ea8de;
+            font-size: 0.92rem;
+            font-weight: 600;
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -682,6 +691,10 @@ else:
           "Atur saldo awal sebelum transaksi tercatat. Pemasukan akan menaikkan"
           " saldo, pengeluaran akan menurunkan saldo."
       ),
+  )
+  st.sidebar.markdown(
+      f'<div class="preview-rp-box">Preview: {format_rp(saldo_input_baru)}</div>',
+      unsafe_allow_html=True,
   )
   col_s1, col_s2 = st.sidebar.columns(2)
   with col_s1:
@@ -767,51 +780,53 @@ if menu == "1. Catat Baru":
           placeholder="Contoh: Beras 5kg / Solar / SPP",
       )
 
-  with st.form("form_transaksi", clear_on_submit=True):
-    col1, col2 = st.columns(2)
-    with col1:
-      tgl_input = st.date_input("Tanggal", value=ref_date)
-      nominal_input = st.number_input(
-          "Nominal (Rp)", min_value=0.0, step=5000.0, format="%.0f"
-      )
-    with col2:
-      pencatat_input = st.text_input("Dicatat oleh", value=pencatat_aktif)
-      catatan_input = st.text_area(
-          "Catatan Detail",
-          height=80,
-          placeholder=(
-              "Tulis rincian item, toko/tempat, atau keperluan secara detail..."
-          ),
-      )
+  col1, col2 = st.columns(2)
+  with col1:
+    tgl_input = st.date_input("Tanggal", value=ref_date)
+    nominal_input = st.number_input(
+        "Nominal (Rp)", min_value=0.0, step=5000.0, format="%.0f"
+    )
+    st.markdown(
+        f'<div class="preview-rp-box">Nominal Terbaca: {format_rp(nominal_input)}</div>',
+        unsafe_allow_html=True,
+    )
+  with col2:
+    pencatat_input = st.text_input("Dicatat oleh", value=pencatat_aktif)
+    catatan_input = st.text_area(
+        "Catatan Detail",
+        height=80,
+        placeholder=(
+            "Tulis rincian item, toko/tempat, atau keperluan secara detail..."
+        ),
+    )
 
-    simpan = st.form_submit_button("Simpan Transaksi", type="primary")
-    if simpan:
-      if nominal_input <= 0:
-        st.error("Nominal harus lebih dari 0.")
-      elif not pencatat_input.strip():
-        st.error("Nama pencatat tidak boleh kosong.")
-      else:
-        tambah_transaksi(
-            sb,
-            tgl_input,
-            jenis_input,
-            kategori_input,
-            sub_item_input,
-            nominal_input,
-            pencatat_input,
-            catatan_input,
-        )
-        perubahan = (
-            f"+{format_rp(nominal_input)}"
-            if jenis_input == "Pemasukan"
-            else f"-{format_rp(nominal_input)}"
-        )
-        st.success(
-            f"Tersimpan ke Cloud ({perubahan}) — {kategori_input}"
-            f" {f'[{sub_item_input}]' if sub_item_input else ''} oleh"
-            f" {pencatat_input}."
-        )
-        st.rerun()
+  if st.button("Simpan Transaksi", type="primary"):
+    if nominal_input <= 0:
+      st.error("Nominal harus lebih dari 0.")
+    elif not pencatat_input.strip():
+      st.error("Nama pencatat tidak boleh kosong.")
+    else:
+      tambah_transaksi(
+          sb,
+          tgl_input,
+          jenis_input,
+          kategori_input,
+          sub_item_input,
+          nominal_input,
+          pencatat_input,
+          catatan_input,
+      )
+      perubahan = (
+          f"+{format_rp(nominal_input)}"
+          if jenis_input == "Pemasukan"
+          else f"-{format_rp(nominal_input)}"
+      )
+      st.success(
+          f"Tersimpan ke Cloud ({perubahan}) — {kategori_input}"
+          f" {f'[{sub_item_input}]' if sub_item_input else ''} oleh"
+          f" {pencatat_input}."
+      )
+      st.rerun()
 
 # ================= 2. DASBOR & GRAFIK =================
 elif menu == "2. Dasbor & Grafik":
