@@ -15,7 +15,6 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 import streamlit as st
-import streamlit.components.v1 as components
 from supabase import Client, create_client
 
 KATEGORI_LIST = [
@@ -78,59 +77,6 @@ def parse_nominal_ketik(teks_input: str) -> float:
   if not digits:
     return 0.0
   return float(int(digits))
-
-
-def pasang_auto_titik_ribuan_live(placeholders: list[str]):
-  """Memformat input angka menjadi titik ribuan langsung saat diketik di browser."""
-  ph_list_js = str(placeholders)
-  components.html(
-      f"""
-      <script>
-      (function() {{
-          const targetPlaceholders = {ph_list_js};
-          const parentDoc = window.parent.document;
-
-          function formatTitik(val) {{
-              const digits = (val || "").replace(/\\D/g, "");
-              if (!digits) return "";
-              return Number(digits).toLocaleString("id-ID");
-          }}
-
-          function attachListeners() {{
-              const inputs = parentDoc.querySelectorAll('input[type="text"]');
-              inputs.forEach((inp) => {{
-                  const ph = inp.getAttribute("placeholder") || "";
-                  if (!targetPlaceholders.includes(ph)) return;
-                  if (inp.dataset.titikBound === "1") return;
-                  inp.dataset.titikBound = "1";
-                  inp.setAttribute("inputmode", "numeric");
-
-                  if (inp.value) {{
-                      const formattedInit = formatTitik(inp.value);
-                      if (inp.value !== formattedInit) {{
-                          inp.value = formattedInit;
-                      }}
-                  }}
-
-                  inp.addEventListener("input", () => {{
-                      const raw = inp.value;
-                      const formatted = formatTitik(raw);
-                      if (raw !== formatted) {{
-                          inp.value = formatted;
-                          inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
-                      }}
-                  }});
-              }});
-          }}
-
-          attachListeners();
-          const observer = new MutationObserver(() => attachListeners());
-          observer.observe(parentDoc.body, {{ childList: true, subtree: true }});
-      }})();
-      </script>
-      """,
-      height=0,
-  )
 
 
 def get_saldo_awal(sb: Client) -> float:
@@ -746,14 +692,19 @@ st.markdown(
             display: flex !important;
             visibility: visible !important;
         }
+        .preview-rp-box {
+            margin-top: 4px;
+            padding: 6px 10px;
+            border-radius: 6px;
+            background-color: rgba(31, 78, 120, 0.14);
+            border-left: 3px solid #4ea8de;
+            font-size: 0.92rem;
+            font-weight: 600;
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
-
-PH_NOMINAL = "Ketik nominal (contoh: 150.000)"
-PH_SALDO = "Ketik saldo awal (contoh: 1.000.000)"
-pasang_auto_titik_ribuan_live([PH_NOMINAL, PH_SALDO])
 
 try:
   sb = get_supabase()
@@ -789,6 +740,23 @@ if "saldo_terbuka" not in st.session_state:
   st.session_state.saldo_terbuka = False
 if "hapus_riwayat_terbuka" not in st.session_state:
   st.session_state.hapus_riwayat_terbuka = False
+if "nominal_input_str" not in st.session_state:
+  st.session_state.nominal_input_str = ""
+if "saldo_input_str" not in st.session_state:
+  st.session_state.saldo_input_str = format_ribuan_ketik(str(int(saldo_awal_db)))
+
+
+def on_nominal_change():
+  st.session_state.nominal_input_str = format_ribuan_ketik(
+      st.session_state.get("widget_nominal_rp", "")
+  )
+
+
+def on_saldo_change():
+  st.session_state.saldo_input_str = format_ribuan_ketik(
+      st.session_state.get("widget_saldo_rp", "")
+  )
+
 
 # --- Sidebar: Saldo Awal Terkunci PIN & Pengaturan Pencatat Baru ---
 st.sidebar.header("Saldo & Pengaturan")
@@ -803,18 +771,26 @@ if not st.session_state.saldo_terbuka:
     if st.button("Buka Kunci Saldo"):
       if pin_input == PIN_SALDO_AWAL:
         st.session_state.saldo_terbuka = True
+        st.session_state.saldo_input_str = format_ribuan_ketik(
+            str(int(saldo_awal_db))
+        )
         st.rerun()
       else:
         st.error("PIN salah.")
 else:
   st.sidebar.success("Kunci edit saldo awal terbuka.")
-  saldo_raw_str = st.sidebar.text_input(
+  st.sidebar.text_input(
       "Saldo Awal / Saldo Dasar (Rp)",
-      value=format_ribuan_ketik(str(int(saldo_awal_db))),
-      placeholder=PH_SALDO,
-      key="widget_saldo_live",
+      value=st.session_state.saldo_input_str,
+      key="widget_saldo_rp",
+      on_change=on_saldo_change,
+      placeholder="Contoh: 9.000.000",
   )
-  saldo_input_baru = parse_nominal_ketik(saldo_raw_str)
+  saldo_input_baru = parse_nominal_ketik(st.session_state.saldo_input_str)
+  st.sidebar.markdown(
+      f'<div class="preview-rp-box">Saldo Awal: {format_rp(saldo_input_baru)}</div>',
+      unsafe_allow_html=True,
+  )
   col_s1, col_s2 = st.sidebar.columns(2)
   with col_s1:
     if st.button("Update Saldo"):
@@ -902,13 +878,22 @@ if menu == "1. Catat Baru":
   col1, col2 = st.columns(2)
   with col1:
     tgl_input = st.date_input("Tanggal", value=ref_date)
-    nominal_raw_str = st.text_input(
+    st.text_input(
         "Nominal (Rp)",
-        value="",
-        placeholder=PH_NOMINAL,
-        key="widget_nominal_live",
+        value=st.session_state.nominal_input_str,
+        key="widget_nominal_rp",
+        on_change=on_nominal_change,
+        placeholder="Contoh: 9.000.000",
+        help=(
+            "Ketik angka (misal 9000000) lalu Enter / tap di luar kotak agar"
+            " otomatis menjadi 9.000.000."
+        ),
     )
-    nominal_input = parse_nominal_ketik(nominal_raw_str)
+    nominal_input = parse_nominal_ketik(st.session_state.nominal_input_str)
+    st.markdown(
+        f'<div class="preview-rp-box">Nominal: {format_rp(nominal_input)}</div>',
+        unsafe_allow_html=True,
+    )
   with col2:
     pencatat_input = st.text_input("Dicatat oleh", value=pencatat_aktif)
     catatan_input = st.text_area(
@@ -971,6 +956,7 @@ if menu == "1. Catat Baru":
           catatan_input,
           bukti_url=url_bukti,
       )
+      st.session_state.nominal_input_str = ""
       perubahan = (
           f"+{format_rp(nominal_input)}"
           if jenis_input == "Pemasukan"
