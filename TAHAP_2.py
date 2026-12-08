@@ -1,6 +1,9 @@
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
+import random
+import re
+import string
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
@@ -12,6 +15,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 import streamlit as st
+import streamlit.components.v1 as components
 from supabase import Client, create_client
 
 KATEGORI_LIST = [
@@ -50,6 +54,83 @@ def get_supabase() -> Client:
   url = st.secrets["supabase"]["url"]
   key = st.secrets["supabase"]["key"]
   return create_client(url, key)
+
+
+def generate_kode_id(existing_codes: set[str] | None = None) -> str:
+  existing = existing_codes or set()
+  huruf = string.ascii_uppercase
+  for _ in range(500):
+    kode = "".join(random.choices(huruf, k=3))
+    if kode not in existing:
+      return kode
+  return "".join(random.choices(huruf, k=3))
+
+
+def format_ribuan_ketik(teks_input: str) -> str:
+  digits = re.sub(r"\D", "", teks_input or "")
+  if not digits:
+    return ""
+  return f"{int(digits):,}".replace(",", ".")
+
+
+def parse_nominal_ketik(teks_input: str) -> float:
+  digits = re.sub(r"\D", "", teks_input or "")
+  if not digits:
+    return 0.0
+  return float(int(digits))
+
+
+def pasang_auto_titik_ribuan_live(placeholders: list[str]):
+  """Memformat input angka menjadi titik ribuan langsung saat diketik di browser."""
+  ph_list_js = str(placeholders)
+  components.html(
+      f"""
+      <script>
+      (function() {{
+          const targetPlaceholders = {ph_list_js};
+          const parentDoc = window.parent.document;
+
+          function formatTitik(val) {{
+              const digits = (val || "").replace(/\\D/g, "");
+              if (!digits) return "";
+              return Number(digits).toLocaleString("id-ID");
+          }}
+
+          function attachListeners() {{
+              const inputs = parentDoc.querySelectorAll('input[type="text"]');
+              inputs.forEach((inp) => {{
+                  const ph = inp.getAttribute("placeholder") || "";
+                  if (!targetPlaceholders.includes(ph)) return;
+                  if (inp.dataset.titikBound === "1") return;
+                  inp.dataset.titikBound = "1";
+                  inp.setAttribute("inputmode", "numeric");
+
+                  if (inp.value) {{
+                      const formattedInit = formatTitik(inp.value);
+                      if (inp.value !== formattedInit) {{
+                          inp.value = formattedInit;
+                      }}
+                  }}
+
+                  inp.addEventListener("input", () => {{
+                      const raw = inp.value;
+                      const formatted = formatTitik(raw);
+                      if (raw !== formatted) {{
+                          inp.value = formatted;
+                          inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                      }}
+                  }});
+              }});
+          }}
+
+          attachListeners();
+          const observer = new MutationObserver(() => attachListeners());
+          observer.observe(parentDoc.body, {{ childList: true, subtree: true }});
+      }})();
+      </script>
+      """,
+      height=0,
+  )
 
 
 def get_saldo_awal(sb: Client) -> float:
@@ -99,6 +180,7 @@ def upload_bukti_foto(sb: Client, uploaded_file, tgl: date) -> str:
 
 def tambah_transaksi(
     sb: Client,
+    kode_id: str,
     tanggal: date,
     jenis: str,
     kategori: str,
@@ -109,6 +191,7 @@ def tambah_transaksi(
     bukti_url: str = "",
 ):
   sb.table("transaksi").insert({
+      "kode_id": kode_id.strip().upper(),
       "tanggal": tanggal.isoformat(),
       "jenis": jenis,
       "kategori": kategori,
@@ -121,8 +204,8 @@ def tambah_transaksi(
   }).execute()
 
 
-def hapus_transaksi(sb: Client, tx_id: int):
-  sb.table("transaksi").delete().eq("id", int(tx_id)).execute()
+def hapus_transaksi_by_kode(sb: Client, kode_id: str):
+  sb.table("transaksi").delete().eq("kode_id", kode_id.strip().upper()).execute()
 
 
 def hapus_semua_transaksi(sb: Client):
@@ -142,6 +225,7 @@ def load_data(sb: Client) -> pd.DataFrame:
     return pd.DataFrame(
         columns=[
             "id",
+            "kode_id",
             "tanggal",
             "jenis",
             "kategori",
@@ -154,8 +238,11 @@ def load_data(sb: Client) -> pd.DataFrame:
         ]
     )
   df = pd.DataFrame(rows)
+  if "kode_id" not in df.columns:
+    df["kode_id"] = ""
   if "bukti_url" not in df.columns:
     df["bukti_url"] = ""
+  df["kode_id"] = df["kode_id"].fillna("")
   df["sub_item"] = df["sub_item"].fillna("")
   df["catatan"] = df["catatan"].fillna("")
   df["bukti_url"] = df["bukti_url"].fillna("")
@@ -380,8 +467,11 @@ def buat_excel(
     riwayat_rows = []
     if not df_filtered.empty:
       for _, r in df_filtered.iterrows():
+        kode_tampil = (
+            str(r["kode_id"]) if str(r.get("kode_id", "")).strip() else str(r["id"])
+        )
         riwayat_rows.append([
-            int(r["id"]),
+            kode_tampil,
             str(r["tanggal"]),
             str(r["jenis"]),
             str(r["kategori"]),
@@ -656,19 +746,14 @@ st.markdown(
             display: flex !important;
             visibility: visible !important;
         }
-        .preview-rp-box {
-            margin-top: 4px;
-            padding: 6px 10px;
-            border-radius: 6px;
-            background-color: rgba(31, 78, 120, 0.14);
-            border-left: 3px solid #4ea8de;
-            font-size: 0.92rem;
-            font-weight: 600;
-        }
     </style>
     """,
     unsafe_allow_html=True,
 )
+
+PH_NOMINAL = "Ketik nominal (contoh: 150.000)"
+PH_SALDO = "Ketik saldo awal (contoh: 1.000.000)"
+pasang_auto_titik_ribuan_live([PH_NOMINAL, PH_SALDO])
 
 try:
   sb = get_supabase()
@@ -723,20 +808,13 @@ if not st.session_state.saldo_terbuka:
         st.error("PIN salah.")
 else:
   st.sidebar.success("Kunci edit saldo awal terbuka.")
-  saldo_input_baru = st.sidebar.number_input(
+  saldo_raw_str = st.sidebar.text_input(
       "Saldo Awal / Saldo Dasar (Rp)",
-      value=float(saldo_awal_db),
-      step=50000.0,
-      format="%.0f",
-      help=(
-          "Atur saldo awal sebelum transaksi tercatat. Pemasukan akan menaikkan"
-          " saldo, pengeluaran akan menurunkan saldo."
-      ),
+      value=format_ribuan_ketik(str(int(saldo_awal_db))),
+      placeholder=PH_SALDO,
+      key="widget_saldo_live",
   )
-  st.sidebar.markdown(
-      f'<div class="preview-rp-box">Preview: {format_rp(saldo_input_baru)}</div>',
-      unsafe_allow_html=True,
-  )
+  saldo_input_baru = parse_nominal_ketik(saldo_raw_str)
   col_s1, col_s2 = st.sidebar.columns(2)
   with col_s1:
     if st.button("Update Saldo"):
@@ -824,13 +902,13 @@ if menu == "1. Catat Baru":
   col1, col2 = st.columns(2)
   with col1:
     tgl_input = st.date_input("Tanggal", value=ref_date)
-    nominal_input = st.number_input(
-        "Nominal (Rp)", min_value=0.0, step=5000.0, format="%.0f"
+    nominal_raw_str = st.text_input(
+        "Nominal (Rp)",
+        value="",
+        placeholder=PH_NOMINAL,
+        key="widget_nominal_live",
     )
-    st.markdown(
-        f'<div class="preview-rp-box">Nominal Terbaca: {format_rp(nominal_input)}</div>',
-        unsafe_allow_html=True,
-    )
+    nominal_input = parse_nominal_ketik(nominal_raw_str)
   with col2:
     pencatat_input = st.text_input("Dicatat oleh", value=pencatat_aktif)
     catatan_input = st.text_area(
@@ -874,8 +952,16 @@ if menu == "1. Catat Baru":
           )
           st.stop()
 
+      kode_terpakai = (
+          set(df_all["kode_id"].astype(str).str.upper().tolist())
+          if not df_all.empty
+          else set()
+      )
+      kode_baru = generate_kode_id(kode_terpakai)
+
       tambah_transaksi(
           sb,
+          kode_baru,
           tgl_input,
           jenis_input,
           kategori_input,
@@ -891,7 +977,8 @@ if menu == "1. Catat Baru":
           else f"-{format_rp(nominal_input)}"
       )
       st.success(
-          f"Tersimpan ke Cloud ({perubahan}) — {kategori_input}"
+          f"Tersimpan ke Cloud [ID: {kode_baru}] ({perubahan}) —"
+          f" {kategori_input}"
           f" {f'[{sub_item_input}]' if sub_item_input else ''} oleh"
           f" {pencatat_input}."
       )
@@ -1008,6 +1095,7 @@ elif menu == "3. Riwayat":
         & df_view_base["kategori"].isin(filter_kat)
     ][[
         "id",
+        "kode_id",
         "tanggal",
         "jenis",
         "kategori",
@@ -1019,6 +1107,14 @@ elif menu == "3. Riwayat":
         "bukti_url",
     ]].copy()
 
+    df_view["id_tampil"] = df_view.apply(
+        lambda r: (
+            str(r["kode_id"]).strip()
+            if str(r.get("kode_id", "")).strip()
+            else str(r["id"])
+        ),
+        axis=1,
+    )
     df_view["nominal_fmt"] = df_view["nominal"].apply(format_rp)
     df_view["saldo_setelah_fmt"] = df_view["saldo_setelah"].apply(format_rp)
     df_view["bukti_status"] = df_view["bukti_url"].apply(
@@ -1027,7 +1123,7 @@ elif menu == "3. Riwayat":
 
     st.dataframe(
         df_view[[
-            "id",
+            "id_tampil",
             "tanggal",
             "jenis",
             "kategori",
@@ -1039,6 +1135,7 @@ elif menu == "3. Riwayat":
             "bukti_status",
         ]].rename(
             columns={
+                "id_tampil": "id",
                 "nominal_fmt": "nominal",
                 "saldo_setelah_fmt": "saldo_setelah",
                 "bukti_status": "bukti_foto",
@@ -1058,7 +1155,7 @@ elif menu == "3. Riwayat":
         )
       else:
         opsi_bukti = {
-            f"ID {int(r['id'])} — {r['tanggal']} | {r['kategori']}"
+            f"[{r['id_tampil']}] — {r['tanggal']} | {r['kategori']}"
             f" ({format_rp(float(r['nominal']))}) oleh {r['pencatat']}": str(
                 r["bukti_url"]
             )
@@ -1084,15 +1181,18 @@ elif menu == "3. Riwayat":
           st.error("Kode akses salah.")
     else:
       st.success("Menu hapus riwayat terbuka.")
-      id_hapus = st.number_input(
-          "Masukkan ID transaksi yang ingin dihapus", min_value=0, step=1
+      kode_id_hapus = st.text_input(
+          "Masukkan ID 3 huruf transaksi yang ingin dihapus",
+          placeholder="Contoh: KXM",
       )
       col_h1, col_h2 = st.columns(2)
       with col_h1:
-        if st.button("Hapus ID Tersebut") and id_hapus > 0:
-          hapus_transaksi(sb, int(id_hapus))
+        if st.button("Hapus ID Tersebut") and kode_id_hapus.strip():
+          hapus_transaksi_by_kode(sb, kode_id_hapus)
           st.session_state.hapus_riwayat_terbuka = False
-          st.success(f"Transaksi ID {int(id_hapus)} dihapus dari Cloud.")
+          st.success(
+              f"Transaksi ID {kode_id_hapus.strip().upper()} dihapus dari Cloud."
+          )
           st.rerun()
       with col_h2:
         if st.button("Kunci Menu Hapus"):
