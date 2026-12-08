@@ -124,6 +124,57 @@ def upload_bukti_foto(sb: Client, uploaded_file, tgl: date) -> str:
   return sb.storage.from_(BUCKET_BUKTI).get_public_url(nama_file)
 
 
+def ekstrak_path_storage(bukti_url: str, bucket_name: str = BUCKET_BUKTI) -> str:
+  if not bukti_url:
+    return ""
+  marker = f"/{bucket_name}/"
+  if marker in bukti_url:
+    return bukti_url.split(marker, 1)[1].split("?", 1)[0]
+  return ""
+
+
+def bersihkan_bukti_lampau(
+    sb: Client,
+    df_all: pd.DataFrame,
+    batas_tanggal: date,
+    bucket_name: str = BUCKET_BUKTI,
+) -> tuple[int, list[str]]:
+  if df_all.empty or "bukti_url" not in df_all.columns:
+    return 0, []
+
+  kandidat = df_all[
+      (df_all["bukti_url"].astype(str).str.strip() != "")
+      & (pd.to_datetime(df_all["tanggal"]).dt.date < batas_tanggal)
+  ].copy()
+
+  if kandidat.empty:
+    return 0, []
+
+  paths_to_delete: list[str] = []
+  kode_terbersihkan: list[str] = []
+
+  for _, row in kandidat.iterrows():
+    path_file = ekstrak_path_storage(str(row.get("bukti_url", "")), bucket_name)
+    if path_file:
+      paths_to_delete.append(path_file)
+      kode_terbersihkan.append(
+          str(row.get("kode_id") or row.get("id") or path_file)
+      )
+      if "kode_id" in row and str(row["kode_id"]).strip():
+        sb.table("transaksi").update({"bukti_url": None}).eq(
+            "kode_id", str(row["kode_id"]).strip().upper()
+        ).execute()
+      elif "id" in row and pd.notna(row["id"]):
+        sb.table("transaksi").update({"bukti_url": None}).eq(
+            "id", int(row["id"])
+        ).execute()
+
+  if paths_to_delete:
+    sb.storage.from_(bucket_name).remove(paths_to_delete)
+
+  return len(paths_to_delete), kode_terbersihkan
+
+
 def tambah_transaksi(
     sb: Client,
     kode_id: str,
@@ -414,7 +465,9 @@ def buat_excel(
     if not df_filtered.empty:
       for _, r in df_filtered.iterrows():
         kode_tampil = (
-            str(r["kode_id"]) if str(r.get("kode_id", "")).strip() else str(r["id"])
+            str(r["kode_id"])
+            if str(r.get("kode_id", "")).strip()
+            else str(r["id"])
         )
         riwayat_rows.append([
             kode_tampil,
@@ -885,8 +938,8 @@ if menu == "1. Catat Baru":
         on_change=on_nominal_change,
         placeholder="Contoh: 9.000.000",
         help=(
-            "Ketik angka (misal 9000000) lalu Enter / tap di luar kotak agar"
-            " otomatis menjadi 9.000.000."
+            "Ketik angka (misal 9000000) lalu tekan Enter / tap di luar kotak"
+            " agar otomatis tampil titik ribuan: 9.000.000."
         ),
     )
     nominal_input = parse_nominal_ketik(st.session_state.nominal_input_str)
@@ -1153,6 +1206,73 @@ elif menu == "3. Riwayat":
         url_terpilih = opsi_bukti[pilihan_label]
         st.image(url_terpilih, caption=pilihan_label, use_container_width=True)
         st.link_button("Buka Foto Ukuran Penuh", url=url_terpilih)
+
+  with st.expander(
+      "Pembersihan Otomatis Foto Bukti Lampau (Hemat Kapasitas Storage)"
+  ):
+    usia_hari = st.number_input(
+        "Hapus foto bukti transaksi yang lebih lama dari berapa hari?",
+        min_value=1,
+        max_value=3650,
+        value=90,
+        step=1,
+    )
+    batas_tgl = date.today() - pd.Timedelta(days=int(usia_hari))
+    df_kandidat_bukti = (
+        df_all[
+            (df_all["bukti_url"].astype(str).str.strip() != "")
+            & (pd.to_datetime(df_all["tanggal"]).dt.date < batas_tgl)
+        ]
+        if not df_all.empty
+        else pd.DataFrame()
+    )
+
+    st.caption(
+        f"Batas tanggal: lebih lama dari **{batas_tgl.isoformat()}** |"
+        f" Ditemukan **{len(df_kandidat_bukti)}** foto bukti kandidat"
+        " pembersihan."
+    )
+    if not df_kandidat_bukti.empty:
+      st.dataframe(
+          df_kandidat_bukti[[
+              c
+              for c in [
+                  "kode_id",
+                  "id",
+                  "tanggal",
+                  "kategori",
+                  "nominal",
+                  "pencatat",
+              ]
+              if c in df_kandidat_bukti.columns
+          ]],
+          use_container_width=True,
+          hide_index=True,
+      )
+
+    kode_bersih_input = st.text_input(
+        "Masukkan Kode Akses untuk Bersihkan Foto Lampau",
+        type="password",
+        key="input_kode_bersih_bukti",
+    )
+    yakin_bersih_bukti = st.checkbox(
+        "Saya yakin ingin menghapus file foto bukti lampau tersebut dari"
+        " Storage (data transaksi tetap disimpan)"
+    )
+    if st.button("Jalankan Pembersihan Foto Lampau"):
+      if kode_bersih_input != KODE_HAPUS_RIWAYAT:
+        st.error("Kode akses salah.")
+      elif not yakin_bersih_bukti:
+        st.error("Centang dulu kotak konfirmasi.")
+      else:
+        jumlah_hapus, daftar_kode = bersihkan_bukti_lampau(
+            sb, df_all, batas_tgl
+        )
+        st.success(
+            f"Selesai! {jumlah_hapus} file foto bukti lampau dibersihkan"
+            f" ({', '.join(daftar_kode[:10])}{'...' if len(daftar_kode) > 10 else ''})."
+        )
+        st.rerun()
 
   with st.expander("Hapus Riwayat Transaksi (Terkunci Kode)"):
     if not st.session_state.hapus_riwayat_terbuka:
