@@ -1353,6 +1353,3 @@ elif menu == "4. Rekapan & Export":
         mime="application/pdf",
         use_container_width=True,
     )
-```[cite: 3]
-
-Silakan langsung salin ke `TAHAP_2.py` dan jalankan. Sudah sesuai dengan alur rotasi 1-masuk-1-keluar yang Anda inginkan?
