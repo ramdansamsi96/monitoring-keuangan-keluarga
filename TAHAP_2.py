@@ -4,6 +4,7 @@ from pathlib import Path
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
+from PIL import Image
 import plotly.express as px
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -41,6 +42,7 @@ SUB_TAGIHAN = [
 ANGGOTA_DEFAULT = ["Suami", "Istri", "Keluarga"]
 PIN_SALDO_AWAL = "1234"
 KODE_HAPUS_RIWAYAT = "969696"
+BUCKET_BUKTI = "Bukti Transaksi"
 
 
 @st.cache_resource
@@ -72,6 +74,29 @@ def set_saldo_awal(sb: Client, nominal: float):
   ).execute()
 
 
+def upload_bukti_foto(sb: Client, uploaded_file, tgl: date) -> str:
+  img = Image.open(uploaded_file)
+  if img.mode in ("RGBA", "P", "LA"):
+    img = img.convert("RGB")
+  max_sisi = 1280
+  if max(img.size) > max_sisi:
+    img.thumbnail((max_sisi, max_sisi))
+
+  buf = BytesIO()
+  img.save(buf, format="JPEG", quality=80, optimize=True)
+  img_bytes = buf.getvalue()
+
+  stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+  nama_file = f"{tgl.year}/{tgl.month:02d}/bukti_{tgl.isoformat()}_{stamp}.jpg"
+
+  sb.storage.from_(BUCKET_BUKTI).upload(
+      path=nama_file,
+      file=img_bytes,
+      file_options={"content-type": "image/jpeg", "upsert": "false"},
+  )
+  return sb.storage.from_(BUCKET_BUKTI).get_public_url(nama_file)
+
+
 def tambah_transaksi(
     sb: Client,
     tanggal: date,
@@ -81,6 +106,7 @@ def tambah_transaksi(
     nominal: float,
     pencatat: str,
     catatan: str,
+    bukti_url: str = "",
 ):
   sb.table("transaksi").insert({
       "tanggal": tanggal.isoformat(),
@@ -90,6 +116,7 @@ def tambah_transaksi(
       "nominal": float(nominal),
       "pencatat": pencatat.strip(),
       "catatan": catatan.strip(),
+      "bukti_url": bukti_url.strip() if bukti_url else None,
       "created_at": datetime.now().isoformat(timespec="seconds"),
   }).execute()
 
@@ -122,12 +149,16 @@ def load_data(sb: Client) -> pd.DataFrame:
             "nominal",
             "pencatat",
             "catatan",
+            "bukti_url",
             "created_at",
         ]
     )
   df = pd.DataFrame(rows)
+  if "bukti_url" not in df.columns:
+    df["bukti_url"] = ""
   df["sub_item"] = df["sub_item"].fillna("")
   df["catatan"] = df["catatan"].fillna("")
+  df["bukti_url"] = df["bukti_url"].fillna("")
   df["dt"] = pd.to_datetime(df["tanggal"])
   df["tahun"] = df["dt"].dt.year
   df["bulan"] = df["dt"].dt.to_period("M").astype(str)
@@ -358,6 +389,7 @@ def buat_excel(
             float(r["nominal"]),
             str(r["pencatat"]),
             str(r["catatan"]),
+            str(r.get("bukti_url", "")),
         ])
     tulis_sheet_tabel(
         ws_riwayat,
@@ -371,6 +403,7 @@ def buat_excel(
             "Nominal",
             "Pencatat",
             "Catatan Detail",
+            "Link Bukti Foto",
         ],
         riwayat_rows,
         rp_cols={6},
@@ -382,6 +415,7 @@ def buat_excel(
             "",
             "Selisih Bersih",
             total_masuk_p - total_keluar_p,
+            "",
             "",
             "",
         ],
@@ -558,13 +592,20 @@ def buat_pdf(
           if r["sub_item"]
           else r["kategori"]
       )
+      catatan_pdf = str(r["catatan"])
+      if r.get("bukti_url"):
+        catatan_pdf = (
+            f"{catatan_pdf} [Ada Bukti Foto]".strip()
+            if catatan_pdf
+            else "[Ada Bukti Foto]"
+        )
       data_rows.append([
           Paragraph(str(r["tanggal"]), style_cell),
           Paragraph(str(r["jenis"]), style_cell),
           Paragraph(kat_gabung, style_cell),
           Paragraph(format_rp(float(r["nominal"])), style_cell),
           Paragraph(str(r["pencatat"]), style_cell),
-          Paragraph(str(r["catatan"]), style_cell),
+          Paragraph(catatan_pdf, style_cell),
       ])
 
   tabel_tx = Table(
@@ -800,12 +841,39 @@ if menu == "1. Catat Baru":
         ),
     )
 
+  bukti_file = st.file_uploader(
+      "Upload Foto Bukti Transaksi (Opsional — Nota / Struk / Barang)",
+      type=["jpg", "jpeg", "png", "webp"],
+      help=(
+          "Pilih foto dari galeri/kamera HP atau file gambar di laptop agar bisa"
+          " dicek kembali."
+      ),
+  )
+  if bukti_file is not None:
+    st.image(
+        bukti_file,
+        caption="Pratinjau Foto Bukti Transaksi",
+        use_container_width=True,
+    )
+
   if st.button("Simpan Transaksi", type="primary"):
     if nominal_input <= 0:
       st.error("Nominal harus lebih dari 0.")
     elif not pencatat_input.strip():
       st.error("Nama pencatat tidak boleh kosong.")
     else:
+      url_bukti = ""
+      if bukti_file is not None:
+        try:
+          with st.spinner("Mengunggah foto bukti ke Cloud..."):
+            url_bukti = upload_bukti_foto(sb, bukti_file, tgl_input)
+        except Exception as e:
+          st.error(
+              "Gagal mengunggah foto bukti. Pastikan bucket"
+              f" '{BUCKET_BUKTI}' sudah dibuat di Supabase Storage: {e}"
+          )
+          st.stop()
+
       tambah_transaksi(
           sb,
           tgl_input,
@@ -815,6 +883,7 @@ if menu == "1. Catat Baru":
           nominal_input,
           pencatat_input,
           catatan_input,
+          bukti_url=url_bukti,
       )
       perubahan = (
           f"+{format_rp(nominal_input)}"
@@ -947,10 +1016,14 @@ elif menu == "3. Riwayat":
         "saldo_setelah",
         "pencatat",
         "catatan",
+        "bukti_url",
     ]].copy()
 
     df_view["nominal_fmt"] = df_view["nominal"].apply(format_rp)
     df_view["saldo_setelah_fmt"] = df_view["saldo_setelah"].apply(format_rp)
+    df_view["bukti_status"] = df_view["bukti_url"].apply(
+        lambda u: "Ada Foto" if str(u).strip() else "-"
+    )
 
     st.dataframe(
         df_view[[
@@ -963,15 +1036,40 @@ elif menu == "3. Riwayat":
             "saldo_setelah_fmt",
             "pencatat",
             "catatan",
+            "bukti_status",
         ]].rename(
             columns={
                 "nominal_fmt": "nominal",
                 "saldo_setelah_fmt": "saldo_setelah",
+                "bukti_status": "bukti_foto",
             }
         ),
         use_container_width=True,
         hide_index=True,
     )
+
+    df_ada_bukti = df_view[df_view["bukti_url"].str.strip() != ""]
+    with st.expander(
+        f"Lihat Foto Bukti Transaksi ({len(df_ada_bukti)} transaksi berfoto)"
+    ):
+      if df_ada_bukti.empty:
+        st.info(
+            "Belum ada foto bukti transaksi pada data riwayat yang tampil."
+        )
+      else:
+        opsi_bukti = {
+            f"ID {int(r['id'])} — {r['tanggal']} | {r['kategori']}"
+            f" ({format_rp(float(r['nominal']))}) oleh {r['pencatat']}": str(
+                r["bukti_url"]
+            )
+            for _, r in df_ada_bukti.iterrows()
+        }
+        pilihan_label = st.selectbox(
+            "Pilih Transaksi untuk Cek Bukti", list(opsi_bukti.keys())
+        )
+        url_terpilih = opsi_bukti[pilihan_label]
+        st.image(url_terpilih, caption=pilihan_label, use_container_width=True)
+        st.link_button("Buka Foto Ukuran Penuh", url=url_terpilih)
 
   with st.expander("Hapus Riwayat Transaksi (Terkunci Kode)"):
     if not st.session_state.hapus_riwayat_terbuka:
